@@ -8,6 +8,7 @@ from fastapi import FastAPI, Query, Request, Body
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse
 import netguard, db, mailer
 from ratelimit import RateLimiter
+import tls_observe
 
 BASE = Path(__file__).parent
 app = FastAPI(title="证书检查工具")
@@ -47,21 +48,20 @@ def info(c: x509.Certificate):
         "not_before": nb.isoformat(), "not_after": na.isoformat(),
         "days_left": (na - dt.datetime.now(dt.timezone.utc)).days,
         "serial": format(c.serial_number, "X"), "san": san[:50],
+        "public_key_algorithm": tls_observe.public_key_algorithm(c),
     }
 
 def fetch(domain, port, timeout=8, target=None):
-    verified, verr = True, None
     def go(ctx):
-        with socket.create_connection((target or domain, port), timeout=timeout) as s:
-            with ctx.wrap_socket(s, server_hostname=domain) as ts:
-                ch = ts.get_unverified_chain() or []
-                return [x509.load_der_x509_certificate(ssl.PEM_cert_to_DER_cert(x) if isinstance(x, str) else (x.public_bytes(ssl.ENCODING_DER) if hasattr(x,'public_bytes') else x)) for x in ch], ts.version()
+        return tls_observe.handshake_and_observe(domain, port, timeout, target, ctx)
     try:
-        return (*go(ssl.create_default_context()), True, None)
+        chain, ver, group = go(ssl.create_default_context())
+        return chain, ver, True, None, group
     except ssl.SSLCertVerificationError as e:
         verr = e.verify_message or str(e)
         ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
-        return (*go(ctx), False, verr)
+        chain, ver, group = go(ctx)
+        return chain, ver, False, verr, group
 
 def match_exit(chain):
     hits = []
@@ -93,7 +93,7 @@ def inspect(raw):
     except netguard.Forbidden as e: raise CheckError(str(e), 403)
     except Exception as e: raise CheckError(f"DNS 查询失败：{e}", 502)
     try:
-        chain, ver, ok, verr = fetch(d, port, target=target)
+        chain, ver, ok, verr, group = fetch(d, port, target=target)
     except socket.gaierror: raise CheckError(f"无法解析域名 {d}（DNS 无记录）", 400)
     except (socket.timeout, TimeoutError): raise CheckError(f"连接 {d}:{port} 超时", 504)
     except ConnectionRefusedError: raise CheckError(f"{d}:{port} 拒绝连接", 502)
@@ -101,9 +101,12 @@ def inspect(raw):
     except OSError as e: raise CheckError(f"网络错误：{e.strerror or e}", 502)
     if not chain: raise CheckError("未获取到证书", 502)
     hits = match_exit(chain)
+    group_name = group or tls_observe.UNOBSERVABLE_GROUP
     return {"domain": d, "port": port, "ips": ips, "tls_version": ver, "verified": ok, "verify_error": verr,
             "leaf": info(chain[0]), "chain": [info(c) for c in chain],
-            "exiting_ca": hits, "migration_steps": MIGRATION if hits else []}
+            "exiting_ca": hits, "migration_steps": MIGRATION if hits else [],
+            "key_exchange_group": group_name,
+            "key_exchange_group_observable": bool(group)}
 
 limiter = RateLimiter()
 def client_ip(req: Request):

@@ -12,6 +12,13 @@ def get(d): return c.get("/api/check", params={"domain": d})
 @pytest.mark.parametrize("d,org", [("github.com", "Sectigo"), ("google.com", "Google Trust Services")])
 def test_real(d, org):
     j = get(d).json(); assert org in j["leaf"]["issuer_org"] and j["verified"] and not j["exiting_ca"]
+    assert j["tls_version"]
+    assert j["leaf"]["public_key_algorithm"]
+    assert j["key_exchange_group"]
+    if j["key_exchange_group_observable"]:
+        assert j["key_exchange_group"] != "本组不可观察"
+    else:
+        assert j["key_exchange_group"] == "本组不可观察"
 
 def _fake_cert(issuer_org, issuer_cn, days=63):
     import datetime as dt
@@ -33,12 +40,15 @@ def emudhra(monkeypatch):
     """emsigner.com 已换成 Sectigo，改用本地生成的 eMudhra 证书链。"""
     real = A.fetch; chain = _fake_cert("eMudhra Technologies Limited", "emSign SSL CA - G1")
     def fake(domain, port, timeout=8, target=None):
-        if domain == "emsigner.com": return chain, "TLSv1.3", True, None
+        if domain == "emsigner.com": return chain, "TLSv1.3", True, None, None
         return real(domain, port, timeout, target)
     monkeypatch.setattr(A, "fetch", fake)
 
 def test_emudhra(emudhra):
     j = get("emsigner.com").json(); assert j["exiting_ca"][0]["name"] == "eMudhra" and len(j["migration_steps"]) >= 5
+    assert j["leaf"]["public_key_algorithm"].startswith("EC ")
+    assert j["tls_version"] == "TLSv1.3"
+    assert j["key_exchange_group"] == "本组不可观察" and j["key_exchange_group_observable"] is False
 
 def test_expired():
     j = get("expired.badssl.com").json()
@@ -96,3 +106,22 @@ def test_subscription_flow(monkeypatch, emudhra):
 
 def test_mailer_log_mode(caplog):
     import mailer; assert mailer.mode() == "log" and mailer.send("x@example.com", "t", "b")
+
+def test_pages_disclaimer_and_health():
+    home = c.get("/")
+    assert home.status_code == 200
+    text = home.text
+    assert "观察报告" in text
+    assert "不是合规认证" in text
+    assert "这是一次公开 443 端口的观察结果" in text
+    assert "不是 CNSA 2.0 / NSA 咨询或任何监管框架的合规证明" in text
+    assert "TLS 1.3 本身不等于后量子" in text
+    assert "曲线已破" not in text
+    assert "已通过认证" not in text
+    assert "已通过 CNSA" not in text
+    assert "已通过 NSA" not in text
+    assert c.get("/repo-check").status_code == 200
+    assert c.get("/supabase-check").status_code == 200
+    h = c.get("/api/health")
+    assert h.status_code == 200 and h.json()["ok"] is True
+
